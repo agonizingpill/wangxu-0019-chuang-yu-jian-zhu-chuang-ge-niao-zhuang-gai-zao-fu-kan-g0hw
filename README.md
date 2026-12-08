@@ -9,6 +9,8 @@ cp .env.example .env
 docker compose up -d --build --wait
 docker compose exec -T backend python -m scripts.seed_demo
 curl -fsS http://localhost:18438/health
+# 夜间补录 120 条窗格筛查（台账幂等，可随时中断、重复执行）
+docker compose exec -T backend python -m scripts.backfill_screenings
 ```
 
 - HTTP 网关 18438、FastAPI 19438、PostgreSQL 17938。接口定义在 `/openapi.json`。
@@ -39,7 +41,9 @@ curl -fsS http://localhost:18438/health
 
 ## 模型和复勘口径
 
-训练特征为窗格反射率、绿植距离、计划巡查分钟数及玻璃材质独热编码。Poisson 损失的直方图梯度提升估计预期观察数，约束反射率及巡查量单调递增、距离单调递减。请求时间应在相同材质的历史巡查时长范围内。各类别至少 8 例、总体至少 48 例。样本按记录号排序并记录 SHA-256。观察率为预计次数除以分钟再乘 100，达到每 100 分钟 0.50 起列为优先排查。
+训练特征为窗格反射率、绿植距离及玻璃材质独热编码（巡查分钟数不作为窗格特征）。参考巡查先归一为每 100 分钟观察率，并以巡查时长为权重做 Poisson 损失的直方图梯度提升（等价于带 `log(分钟/100)` 暴露偏移的计数模型），约束反射率单调递增、绿植距离单调递减。筛查时同一扇窗的每百分钟风险与优先结论不随请求时长变化，预测次数按 `风险率 × 分钟 / 100` 随时长线性增加。请求时间应在相同材质的历史巡查时长范围内。各类别至少 8 例、总体至少 48 例。样本按记录号排序并记录 SHA-256；每条筛查在 `screening_reference_samples` 中关联本次拟合使用的全部参考样本（含序号与队列摘要），`GET /panes/{code}/screenings/{id}` 返回 `reference_samples` 编号列表，`GET /panes/{code}/screenings/{id}/reference-samples` 返回样本明细。观察率达到每 100 分钟 0.50 起列为优先排查。
+
+夜间补录由 `python -m scripts.backfill_screenings` 执行：默认按在库窗格确定性生成 120 个 `(窗格, 分钟)` 计划（3 块演示窗各 40 个时长，覆盖 60–3600 分钟），计划逐项写入 `screening_backfill_items` 台账并以 `item_key` 作为筛查的幂等键；每项在同一事务内完成筛查、样本关联与台账完结。中断（SIGKILL/SIGTERM 或进程退出）后重跑只处理 `pending/failed` 项，已完成项跳过，重试不产生重复筛查；改造单的 `screening_id` 外键始终指向最初引用的筛查行，补录不会删除或重建既有筛查。`--limit N` 可做分批演练，`--pane`、`--minutes`、`--batch` 可自定义计划。
 
 同轮两窗须各覆盖至少 50%，有效分钟数为巡查分钟乘覆盖比例，各至少 12 分钟。施工当天剔除。跨前后窗口的配对要求对应时段与天气一致，且目标和对照的有效工作量分别相差不超过较大值的 25%。确定性最大匹配选出尽量多的配对巡查日，每天最多贡献一个时段，优先选有效覆盖较高的轮次。每侧须包含至少 3 个不同巡查日，目标和对照各累计至少 60 个有效分钟。签署报告计算目标前后观察率差减去对照前后观察率差，负值为 `close_out`，其余为 `follow_up`。
 
@@ -60,15 +64,19 @@ curl -fsS http://localhost:18438/health
 │   ├── domain/                 窗格巡查、鸟撞风险筛查、防撞改造与复勘
 │   │   ├── routes.py           业务 API 的路由入口
 │   │   ├── patrols.py          保存鸟撞巡查及实际观测
-│   │   ├── risk_model.py       计算分窗鸟撞风险建议
+│   │   ├── risk_model.py       时长归一的分窗风险率模型（Poisson 暴露偏移 boosting）
+│   │   ├── screenings.py       筛查入队、落库、风险视图与参考样本关联
+│   │   ├── backfill.py         120 条夜间补录计划与可恢复台账执行器
 │   │   ├── matched_patrols.py  匹配可对照的改造前后巡查记录
 │   │   ├── reports.py          汇总改造复勘及原始巡查证据
 │   │   ├── tasks.py            为 worker 注册本项目的异步任务
 │   │   └── seed.py             准备业务演示数据
-│   ├── migrations/             按编号执行的 PostgreSQL 迁移，覆盖窗格、巡查证据、风险筛查和改造复勘
-│   │   └── 001_core.sql        创建账号、审计事件和任务队列表
-│   └── scripts/                演示环境初始化命令
-│       └── seed_demo.py        初始化演示账号并导入业务样例
+│   ├── migrations/             按编号执行的 PostgreSQL 迁移，覆盖窗格、巡查证据、风险筛查、改造复勘与补录台账
+│   │   ├── 001_core.sql        创建账号、审计事件和任务队列表
+│   │   └── 050_screening_traceability.sql  稳定风险率、筛查-参考样本关联与补录台账
+│   └── scripts/                演示环境初始化与夜间补录命令
+│       ├── seed_demo.py        初始化演示账号并导入业务样例
+│       └── backfill_screenings.py  可中断、可重试的 120 条窗格筛查补录
 ├── gateway/                    Nginx 网关配置
 │   └── default.conf            转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example                本地启动所需的环境变量示例
